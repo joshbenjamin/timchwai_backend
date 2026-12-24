@@ -2009,14 +2009,16 @@ async function dedupeCareers({ reportFile, remove = null, backupFile = null } = 
     }
   }));
   if (cacheFile) fs.writeFileSync(cacheFile, JSON.stringify(cache));
-  for (const list of ['sure', 'uncertain', 'genuine']) report[list].sort((a, b) => a.older.id - b.older.id);
+  for (const list of ['sure', 'uncertain', 'genuine']) report[list].sort((a, b) => a.remove.id - b.remove.id);
 
   const one = async (sql) => db.query(sql, { type: QueryTypes.SELECT });
   // each: a player's second link to the same squad, with the first one
-  report.squadLinks = (await one(`SELECT row_to_json(k) AS keep, row_to_json(d) AS remove FROM player_team_seasons d
-    JOIN player_team_seasons k USING (player_id, team_season_id)
-    WHERE d.id > k.id AND k.id = (SELECT MIN(id) FROM player_team_seasons m WHERE m.player_id = d.player_id AND m.team_season_id = d.team_season_id)
-      AND (d.appearances, d.goals) IS NOT DISTINCT FROM (k.appearances, k.goals) ORDER BY d.id`));
+  report.squadLinks = await one(`WITH doubled AS (
+      SELECT player_id, team_season_id, MIN(id) AS first FROM player_team_seasons GROUP BY 1, 2 HAVING COUNT(*) > 1)
+    SELECT row_to_json(k) AS keep, row_to_json(d) AS remove FROM doubled g
+    JOIN player_team_seasons k ON k.id = g.first
+    JOIN player_team_seasons d ON d.player_id = g.player_id AND d.team_season_id = g.team_season_id AND d.id > g.first
+    WHERE (d.appearances, d.goals) IS NOT DISTINCT FROM (k.appearances, k.goals) ORDER BY d.id`);
   report.teamSeasons = await one(`SELECT team_id, league_season_id, array_agg(id ORDER BY id) AS ids FROM team_seasons
     GROUP BY team_id, league_season_id HAVING COUNT(*) > 1`);
   report.playersSamePerson = await one(`SELECT name_basic, birth_date, array_agg(id ORDER BY id) AS ids FROM players
@@ -2076,7 +2078,7 @@ const COPIED_TABLES = {
 async function removeCopies(report, backupFile) {
   if (!backupFile) throw new Error('A backup file is needed before anything is removed');
   const work = {
-    careers: report.sure.map((c) => ({ remove: c.older, keep: c.newer })),
+    careers: report.sure,
     player_team_seasons: report.squadLinks,
   };
   await db.transaction(async (transaction) => {
@@ -2085,6 +2087,8 @@ async function removeCopies(report, backupFile) {
       if (!copies.length) continue;
       const columns = COPIED_TABLES[table];
       const ids = copies.flatMap((c) => [c.remove.id, c.keep.id]);
+      const going = new Set(copies.map((c) => c.remove.id));
+      if (going.size !== copies.length || copies.some((c) => going.has(c.keep.id))) throw new Error(`${table}: a row is listed twice, or both kept and removed`);
       const now = new Map((await db.query(`SELECT * FROM ${table} WHERE id IN (:ids) FOR UPDATE`,
         { replacements: { ids }, transaction, type: QueryTypes.SELECT })).map((r) => [r.id, r]));
       const changed = (seen) => !now.has(seen.id) || columns.some((k) => now.get(seen.id)[k] !== seen[k]);

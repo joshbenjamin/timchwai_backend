@@ -136,6 +136,7 @@ function staleReason(older, newer) {
   if (sameLoan && sameStart && !older.to_year && newer.to_year && grew) return 'open spell has since ended';
   if (sameLoan && sameStart && sameFigures(older, newer)) return 'end year corrected';
   if (!sameLoan && sameStart && sameEnd && sameFigures(older, newer)) return 'loan flag corrected';
+  if (sameLoan && older.apps > 0 && sameFigures(older, newer) && overlaps(older, newer)) return 'years corrected';
   if (overlaps(older, newer)) return 'overlapping';
   return null;
 }
@@ -146,7 +147,7 @@ const SAME_SCRAPE_GAP = 60;
 const WEAK_REASONS = ['overlapping', 'other club, same years'];
 
 // Look for copies among one player's rows. `page` is readCareerSpells() with team_id filled in (null = unknown).
-//   sure:      safe to remove: a clear copy from an earlier scrape, and the page lists only the newer row
+//   sure:      `remove` is a clear copy of `keep` from another scrape, and the page lists only `keep`
 //   uncertain: looks like a copy, but the evidence is incomplete
 //   genuine:   the pair only looks alike: the page lists both
 function findCareerCopies(rows, page = null) {
@@ -162,17 +163,32 @@ function findCareerCopies(rows, page = null) {
       .sort((a, b) => WEAK_REASONS.includes(a.reason) - WEAK_REASONS.includes(b.reason) || b.newer.id - a.newer.id);
     if (!matches.length) continue;
     const best = matches[0];
-    const sameKey = spellKey(older) === spellKey(best.newer);
-    const pageCount = spells ? spells.filter((s) => spellKey(s) === spellKey(older)).length : 0;
-    const olderGone = sameKey ? pageCount === 1 && (best.reason === 'exact copy' || !agrees(older)) : !onPage(older);
+    const { newer, reason } = best;
+    const add = (list, why, remove = older) =>
+      out[list].push({ remove, keep: remove === older ? newer : older, reason, why });
 
-    if (!spells) out.uncertain.push({ ...best, why: 'page could not be checked' });
-    else if (page.unreadRows) out.uncertain.push({ ...best, why: 'part of the page could not be read' });
-    else if (!olderGone) (sameKey && pageCount < 2 ? out.uncertain : out.genuine).push({ ...best, why: 'page lists the older row' });
-    else if (!onPage(best.newer)) out.uncertain.push({ ...best, why: 'page lists neither row' });
-    else if (WEAK_REASONS.includes(best.reason)) out.uncertain.push({ ...best, why: 'page lists only the newer row, but the rows differ too much' });
-    else out.sure.push({ ...best, why: 'page lists only the newer row' });
+    if (!spells) { add('uncertain', 'page could not be checked'); continue; }
+    if (page.unreadRows) { add('uncertain', 'part of the page could not be read'); continue; }
+    const weak = WEAK_REASONS.includes(reason);
+    if (spellKey(older) === spellKey(newer)) {
+      // the page's row counts for whichever stored row has its end year
+      const listed = spells.filter((s) => spellKey(s) === spellKey(older));
+      if (listed.length > 1) add('genuine', 'page lists both rows');
+      else if (!listed.length) add('uncertain', 'page lists neither row');
+      else if (weak) add('uncertain', 'page lists one row, but the rows differ too much');
+      else if (reason !== 'exact copy' && !agrees(newer)) add('uncertain', 'page does not have the newer end year');
+      else add('sure', 'page lists only the newer row');
+    } else if (onPage(older) && onPage(newer)) add('genuine', 'page lists both rows');
+    else if (!onPage(older) && !onPage(newer)) add('uncertain', 'page lists neither row');
+    else {
+      const remove = onPage(older) ? newer : older;
+      const which = remove === older ? 'newer' : 'older';
+      if (weak) add('uncertain', `page lists only the ${which} row, but the rows differ too much`, remove);
+      else add('sure', `page lists only the ${which} row`, remove);
+    }
   }
+  const seen = new Set();   // a row can be a copy of two others: list it once
+  out.sure = out.sure.filter((c) => !seen.has(c.remove.id) && seen.add(c.remove.id));
   return out;
 }
 

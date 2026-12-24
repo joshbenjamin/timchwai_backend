@@ -95,20 +95,31 @@ describe('findCareerCopies', () => {
   test('finds a copy the page no longer lists', () => {
     const rows = [row(50804, 1990, 1998, 231, 73), row(106028, 1989, 1998, 231, 73)];
     const found = findCareerCopies(rows, page(spell(1989, 1998, 231, 73)));
-    expect(found.sure.map((c) => c.older.id)).toEqual([50804]);
+    expect(found.sure.map((c) => c.remove.id)).toEqual([50804]);
   });
 
   test('finds an open spell that has since ended (Samuele Di Benedetto)', () => {
     const rows = [row(20867, 2023, null, 17), row(99913, 2023, 2026, 82, 2)];
-    expect(findCareerCopies(rows, page(spell(2023, 2026, 82, 2))).sure.map((c) => c.older.id)).toEqual([20867]);
+    expect(findCareerCopies(rows, page(spell(2023, 2026, 82, 2))).sure.map((c) => c.remove.id)).toEqual([20867]);
   });
 
   test('finds a copy under another team id, but is not sure when only the years agree', () => {
     const other = (args, team) => ({ ...args, type: 'YOUTH', team });
     const mantois = [row(1, 2019, 2020, 11, 1), row(900, 2019, 2020, 11, 1, { team_id: 10022 })];
-    expect(findCareerCopies(mantois, page(mantois[1])).sure.map((c) => c.older.id)).toEqual([1]);
+    expect(findCareerCopies(mantois, page(mantois[1])).sure.map((c) => c.remove.id)).toEqual([1]);
     const pau = [other(row(1, 2009, 2010), 'Pau'), other(row(900, 2009, 2010, 0, 0, { team_id: 5 }), 'Castelmaurou')];
     expect(findCareerCopies(pau, page(pau[1]))).toMatchObject({ sure: [], uncertain: [{ reason: 'other club, same years' }] });
+  });
+
+  test('removes the newer row when the page lists only the older one (Mason Mount at Vitesse)', () => {
+    const rows = [row(2887, 2017, 2018, 29, 9), row(100765, 2017, 2018, 29, 9, { team_id: 7 })];
+    const [copy] = findCareerCopies(rows, page(rows[0])).sure;
+    expect([copy.remove.id, copy.keep.id]).toEqual([100765, 2887]);
+  });
+
+  test('finds a copy whose start and end years were both corrected', () => {
+    const rows = [row(20868, 2024, null, 1), row(99914, 2023, 2024, 1)];
+    expect(findCareerCopies(rows, page(rows[1])).sure.map((c) => c.remove.id)).toEqual([20868]);
   });
 
   test('is never sure without the page', () => {
@@ -117,9 +128,9 @@ describe('findCareerCopies', () => {
     expect(found.uncertain).toHaveLength(1);
   });
 
-  test('is not sure when the page lists the older row, or years and figures both differ', () => {
+  test('is not sure when the page lists neither row, or years and figures both differ', () => {
     const rows = [row(1, 1990, 1998, 231, 73), row(900, 1989, 1998, 231, 73)];
-    expect(findCareerCopies(rows, page(spell(1990, 1998, 231, 73))).sure).toEqual([]);
+    expect(findCareerCopies(rows, page(spell(1991, 1998, 231, 73)))).toMatchObject({ sure: [], uncertain: [{}] });
     const other = [row(1, 2010, 2013, 40), row(900, 2011, 2015, 12)];
     expect(findCareerCopies(other, page(spell(2011, 2015, 12)))).toMatchObject({ sure: [], uncertain: [{ reason: 'overlapping' }] });
   });
