@@ -6,8 +6,6 @@ const TeamSeason = require('../TeamSeason');
 const PlayerTeamSeason = require('../PlayerTeamSeason');
 const Player = require('../Player');
 const Career = require('../Career');
-const League = require('../League');
-const LeagueSeason = require('../LeagueSeason');
 
 const db = require('../../database');
 const logger = require('../../logger');
@@ -337,106 +335,4 @@ exports.getPlayerInTeamSeasons = async (req, res) => {
         logger.error(error);
         res.status(500).send("Internal Server Error");
       }
-};
-
-exports.getPlayerInEuros2024 = async (req, res) => {
-  PlayerTeamSeason.associate(models);
-  TeamSeason.associate(models);
-  Team.associate(models);
-  LeagueSeason.associate(models);
-  League.associate(models);
-  Player.associate(models);
-  Career.associate(models);
-
-  const league = await League.findOne({
-    where: { name: "UEFA European Championship" },
-  });
-
-  if (!league) {
-    throw new Error(`League not found with name: UEFA European Championship`);
-    return;
-  }
-  else{
-    logger.info(`League Found: ${league.name}`);
-  }
-
-  const leagueSeason = await LeagueSeason.findOne({
-    where: { league_id: league.id, from_year: 2024, to_year: 2024 },
-  });
-
-  if (!leagueSeason) {
-    throw new Error(`LeagueSeason not found for league_id: ${league.id} and ${2024}`);
-  }
-  else{
-    logger.info(`League Season found: ${leagueSeason.from_year} to ${leagueSeason.to_year}`);
-  }
-
-  const leagueSeasonId = leagueSeason.id;
-
-  if (!leagueSeasonId) {
-    console.error("leagueSeasonId is undefined or null");
-    throw new Error("Invalid leagueSeasonId");
-  }
-
-  console.log("leagueSeasonId:", leagueSeasonId);
-
-  const query = `SELECT players.id, players.name_basic
-      FROM players
-      JOIN player_team_seasons ps ON players.id = ps.player_id
-      JOIN team_seasons ts ON ps.team_season_id = ts.id
-      JOIN league_seasons ls ON ts.league_season_id = ls.id
-      JOIN leagues lg ON ls.league_id = lg.id
-      WHERE ls.id = :leagueSeasonId AND players.name_basic IS NOT NULL
-      ORDER BY RANDOM() LIMIT 1;`;
-
-  try {
-    const [results, metadata] = await db.query(query, {
-      replacements: { leagueSeasonId },
-    });
-
-    const randomPlayerId = results.length > 0 ? results[0].id : null;
-
-    if (randomPlayerId) {    
-      const player = await Player.findOne({
-          where: {
-            id: randomPlayerId
-          },
-          include: [
-            {
-              model: Career,
-              required: false,
-              include: [
-                {
-                  model: Team,
-                  attributes: ['name', 'image'],
-                }
-              ],
-            },
-          ],
-          order: [
-            [Career, 'from_year', 'ASC'],
-            [Career, 'to_year', 'ASC']
-          ],
-          subQuery: true,
-      });
-    
-      try {
-        if (player){
-          logger.info("Random player found");
-          res.json(player.toJSON());
-        } else {
-          logger.error("No random player found");
-          res.status(404).send("No random player found");
-        }
-      } catch (error) {
-        logger.error(error);
-        res.status(500).send("Internal Server Error");
-      }
-
-    } else {
-      console.error("No player found for the given league season");
-    }
-  } catch (error) {
-    console.error("Error executing query:", error);
-  }
 };
