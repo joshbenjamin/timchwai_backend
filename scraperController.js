@@ -14,6 +14,7 @@ const {
     cleanFootnoteNames,
     mergeDuplicateTeams,
     mergeDuplicateTeamSeasons,
+    dedupeCareers,
     currentSeasonStartYear,
     latestProcessedSeason,
     processEuro2024Players,
@@ -110,7 +111,7 @@ const argv = yargs(hideBin(process.argv))
   .option('func', {
     alias: 'f',
     description: 'Specify which function to execute',
-    choices: ['league', 'internationalLeague', 'players', 'teams', 'addPlayer', 'refreshPlayers', 'mergeDuplicates', 'cleanFootnoteNames', 'mergeTeams', 'mergeTeamSeasons'],
+    choices: ['league', 'internationalLeague', 'players', 'teams', 'addPlayer', 'refreshPlayers', 'mergeDuplicates', 'cleanFootnoteNames', 'mergeTeams', 'mergeTeamSeasons', 'dedupeCareers'],
     demandOption: true,
   })
   .option('leagueName', {
@@ -163,6 +164,14 @@ const argv = yargs(hideBin(process.argv))
     description: 'mergeDuplicates / cleanFootnoteNames: actually change data (default is a dry run that only reports)',
     type: 'boolean',
     default: false,
+  })
+  .option('report', {
+    description: 'dedupeCareers: file for the full lists (with --apply: the reviewed report whose copies are removed)',
+    type: 'string',
+  })
+  .option('backup', {
+    description: 'dedupeCareers --apply: new file that receives the removed rows as SQL, to restore them',
+    type: 'string',
   })
   .option('loose', {
     description: 'mergeDuplicates: also merge players with the same name + birth date but a different Wikipedia page (renamed pages)',
@@ -221,6 +230,14 @@ const argv = yargs(hideBin(process.argv))
     } else if (argv.func === 'mergeTeamSeasons') {
       await mergeDuplicateTeamSeasons({ apply: argv.apply });
       console.log('mergeTeamSeasons finished');
+    } else if (argv.func === 'dedupeCareers') {
+      if (!argv.report || (argv.apply && !argv.backup)) {
+        console.error('dedupeCareers needs --report <file>, and --backup <file> with --apply.');
+        process.exit(1);
+      }
+      const remove = argv.apply ? JSON.parse(require('fs').readFileSync(argv.report, 'utf8')) : null;
+      await dedupeCareers({ reportFile: argv.report, remove, backupFile: argv.backup });
+      console.log('dedupeCareers finished');
     } else if (argv.func === 'cleanFootnoteNames') {
       await cleanFootnoteNames({ apply: argv.apply });
       console.log('cleanFootnoteNames finished');

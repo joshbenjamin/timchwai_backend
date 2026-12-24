@@ -1,3 +1,4 @@
+const fs = require('fs');
 const cheerio = require('cheerio');
 const moment = require('moment');
 const url = require('url');
@@ -7,6 +8,8 @@ const models = require('../models');
 const {League, LeagueSeason, Team, TeamSeason, Player, PlayerTeamSeason, Career} = require('../models');
 
 const fetchWikiResponse = require('./wikimedia');
+const { fetchWikiPage } = fetchWikiResponse;
+const { readCareerSpells, planCareerSync, findCareerCopies, spellKey } = require('./careers');
 
 const logger = require('../logger');
 const { Sequelize, Op, QueryTypes } = require('sequelize');
@@ -87,6 +90,21 @@ async function findOrCreateTeam(name, wiki_link) {
   const k = normalizeTeamLink(wiki_link);
   if (k && !(await getTeamIndex()).has(k)) teamIndex.set(k, team.id);
   return [team, created];
+}
+
+// The team of a career row: by page, then by name (clubs without a page), else a new one.
+async function findCareerTeam(name, wiki_link) {
+  return (wiki_link && (await findOrCreateTeamLookup(wiki_link))) || Team.findOne({ where: { name } });
+}
+
+async function findOrCreateCareerTeam(name, wiki_link) {
+  const existing = await findCareerTeam(name, wiki_link);
+  if (existing) return existing;
+  const [team, created] = await Team.findOrCreate({ where: { name, wiki_link } });
+  if (created) logger.info(`Team created: ${team.name} with ${wiki_link}`);
+  const key = normalizeTeamLink(wiki_link);   // later spells linking the same page must find this team
+  if (key && !(await getTeamIndex()).has(key)) teamIndex.set(key, team.id);
+  return team;
 }
 
 async function latestProcessedSeason(leagueName) {
@@ -1250,201 +1268,37 @@ async function processPlayerPage(player, { refresh = false, prune = null } = {})
       logger.error(`Player not updated: ${player.name}\n${error}`);
     }
 
-    const tableRows = $('table.infobox tbody tr:not(:has(table.infobox-subbox))');
-    let currentType = '';
-    let careersFound = false;
-    let careersCreated = 0;
-    const seenCareers = new Set();   // `${from_year}|${type}|${team_id}|${loan}` of every career found on the page
-    let unreadRows = 0;              // career rows we could not read: pruning is unsafe for this player then
+    const page = readCareerSpells($);
+    const { careersFound, unreadRows } = page;
+    logger.info(`Careers on the page for ${player.name}: ${page.spells.length} read, ${unreadRows} unreadable`);
 
-    const numRows = tableRows.length;
-    logger.info(`Number of rows in table: ${numRows}`);
-    for (let i = 0; i < numRows; i++){
-      const row = $(tableRows[i]);
-      let header = row.find('.infobox-header').text().trim().toUpperCase();
+    const spells = [];
+    for (const spell of page.spells) {
+      const team = await findOrCreateCareerTeam(spell.teamName, spell.teamUrl);
+      const { teamName, teamUrl, ...values } = spell;
+      spells.push({ ...values, team_id: team.id, team: team.name });
+      logger.info(`  ${team.name} ${spell.from_year}-${spell.to_year ?? ''} ${spell.type}${spell.loan ? ' (loan)' : ''}: ${spell.apps} apps, ${spell.goals} goals`);
+    }
+    const seenCareers = new Set(spells.map(spellKey));
 
-      if (header.includes('CAREER')) {
-        careersFound = true;
+    await db.transaction(async (transaction) => {
+      const stored = await db.query(
+        'SELECT c.*, t.name AS team FROM careers c JOIN teams t ON t.id = c.team_id WHERE c.player_id = :id ORDER BY c.id',
+        { replacements: { id: player.id }, transaction, type: QueryTypes.SELECT });
+      const { updates, creates } = planCareerSync(stored, spells, { unreadRows });
+      for (const { id, values } of updates) {
+        await Career.update(values, { where: { id }, transaction });
       }
-
-      if (careersFound){
-        if (header.includes('YOUTH')) {
-          currentType = 'YOUTH';
-        } else if (header.includes('COLLEGE')) {
-          currentType = 'COLLEGE'; 
-        }else if (header.includes('SENIOR')) {
-          currentType = 'SENIOR';
-        } else if (header.includes('INTERNATIONAL')) {
-          currentType = 'INTERNATIONAL';
-        } else if (header.includes('MANAGER')) {
-          currentType = 'MANAGER';
-        } else if (row.find('.infobox-label').length > 0) {
-
-          const cssNames = ['.infobox-data-b', '.infobox-data-c'];
-          let appearances = null;
-          let goalsScored = null;
-
-          let teamElement = row.find('td.infobox-data, td.infobox-data-a').first();
-          // let teamElement = null;
-          if (row.find(cssNames[0]) && row.find(cssNames[1])){
-            appearances = row.find(cssNames[0]) ? parseInt(row.find(cssNames[0]).text().trim(), 10) : null;
-            goalsScored = row.find(cssNames[1]) ? parseInt(row.find(cssNames[1]).text().replace('(', '').replace(')', '').trim(), 10 ): null;
-            
-            // let teamElement = row.find('td.infobox-data, td.infobox-data-a');
-          } else {
-            // let teamElement = row.find('td.infobox-data, td.infobox-data-a');
-          }
-
-          if (!teamElement){
-            logger.error(`No teamElement found at ${index} for ${player.name}`);
-            continue;
-          }
-          const years = row.find('.infobox-label').text().trim();
-          let fromYear = null;
-          let toYear = null;
-          if (years && years.length != 0){
-            if(years.toLowerCase().includes('year') || years.toLowerCase().includes('total')){
-              continue;
-            }
-            const yearParts = years.replace('–', '-').split('-');
-            try {
-              fromYear = parseInt(yearParts[0], 10);
-              if (isNaN(fromYear)){
-                logger.error(`Not creating career with incomplete year information for ${player.wiki_link}`);
-                unreadRows++;
-                continue;
-              }
-            } catch (error) {
-              logger.error(`Trying to parse fromYear for ${player.name} - ${years}`);
-              unreadRows++;
-              continue;
-            }
-            if (yearParts.length > 1){
-              if (yearParts[1] === ''){
-                toYear = null;
-              } else {
-                toYear = parseInt(yearParts[1], 10)
-              }
-
-              if (yearParts[0] === ''){
-                fromYear = toYear;
-              }
-            } else {
-              toYear = fromYear;
-            }
-          } else {
-            logger.error(`No years for ${player.name} at ${teamElement.find('sup.reference').remove().text().trim()}, not creating Career`);
-            continue;   // no years at all: such a row can never have become a stored career, so it does not block pruning
-          }
-
-          // This happens at times, do this instead of calling seperate correct Careers funct
-          if(fromYear == 0){
-            fromYear = toYear;
-          }
-          
-          teamElement.find('sup.reference').remove();
-          let teamAnchor = teamElement.find('a');
-
-          const teamExtracted = teamElement.find('a');
-          logger.info(`Team Extracted element: ${teamExtracted}`);
-
-          let teamName = teamAnchor.length ? teamAnchor.text() : teamElement.text();
-          let onLoan = false;
-          if (teamElement.text().toLowerCase().includes('loan')) {
-            onLoan = true;
-          }
-          teamName = teamName.replace(/(→|loan|\(|\))/g, '').trim();
-          const teamUrlFull = teamElement.find('a').attr('href');
-          const teamUrl = teamUrlFull ? teamUrlFull.split('/').pop() : null;
-
-          logger.info(`Team Name: ${teamName}`);
-          logger.info(`Team URL: ${teamUrl}`);
-          logger.info(`fromYear: ${fromYear}`);
-          logger.info(`toYear: ${toYear}`);
-          logger.info(`Apps: ${appearances}`);
-          logger.info(`Goals: ${goalsScored}`);
-          logger.info(`Type: ${currentType}`);
-          logger.info('\n----------------\n');
-
-          // First find team with name, then create new team if this is a new URL
-          const teamWithName = (teamUrl && (await findOrCreateTeamLookup(teamUrl))) || await Team.findOne({
-            where: {
-              name: teamName,
-            }
-          })
-
-          let team;
-          if (!teamWithName){
-            [team, teamCreated] = await Team.findOrCreate({
-              where: {
-                name: teamName,
-                wiki_link: teamUrl,
-              }
-            });
-
-            if (teamCreated){
-              logger.info(`Team created: ${team.name} with ${teamUrl}`);
-            } else {
-              if (team){
-                logger.info(`Team found successfully: ${team.name}`);
-              } else {
-                logger.error(`'No team found or created for that Name and URL`);
-              }
-            }
-          } else {
-            team = teamWithName;
-          }
-
-          seenCareers.add(`${fromYear}|${currentType}|${team.id}|${onLoan}`);
-
-          let whereObj = {
-            from_year: fromYear,
-            type: currentType,
-            player_id: player.id,
-            team_id: team.id,
-            loan: onLoan,
-          };
-
-          const [career, careerCreated] = await Career.findOrCreate({
-            where: whereObj
-          });
-
-          if (careerCreated){
-            logger.info(`Career created for ${player.name} at ${team.name} - ${fromYear} to ${toYear}`);
-            careersCreated++;
-          } else {
-            if (career){
-              logger.info(`Career has already been created for ${player.name} at ${team.name} - ${fromYear} to ${toYear}`);
-            } else {
-              logger.error(`Error creating Career for ${player.name} at ${team.name} - ${fromYear} to ${toYear}`);
-            }
-          }
-          
-          let updateObj = {
-            to_year: toYear ? toYear : null,
-            apps: appearances ? appearances : 0,
-            goals: goalsScored ? goalsScored : 0,
-          }
-
-          const [updatedRowsCount, [updatedCareer]] = await Career.update(updateObj, {
-            where: whereObj,
-            returning: true, // This returns the updated instance
-          });
-          
-          if (updatedRowsCount > 0) {
-            logger.info(`Career updated for ${player.name} at ${team.name} - ${fromYear} to ${toYear}`);
-          } else {
-            logger.error(`Failed to update Career for ${player.name} at ${team.name} - ${fromYear} to ${toYear}`);
-          }
-
-        }
+      for (const values of creates) {
+        await Career.create({ ...values, player_id: player.id }, { transaction });
       }
-    };
+      logger.info(`Careers saved for ${player.name}: ${updates.length} updated, ${creates.length} created`);
+    });
 
     // Careers stored for this player that the page no longer lists
     if (prune && careersFound && seenCareers.size > 0) {
       const stored = await Career.findAll({ where: { player_id: player.id } });
-      const stale = stored.filter(c => !seenCareers.has(`${c.from_year}|${c.type}|${c.team_id}|${!!c.loan}`));
+      const stale = stored.filter(c => !seenCareers.has(spellKey(c)));
       if (stale.length) {
         const teamRows = await Team.findAll({ where: { id: stale.map(c => c.team_id) }, attributes: ['id', 'name'], raw: true });
         const teamName = new Map(teamRows.map(t => [t.id, t.name]));
@@ -1818,7 +1672,7 @@ async function absorbPlayer(keeperId, dupeId, t, c) {
   const dupeCareers = await Career.findAll({ where: { player_id: dupeId }, transaction: t });
   for (const car of dupeCareers) {
     const has = keeperCareers.some(k => k.team_id === car.team_id && k.from_year === car.from_year &&
-      k.to_year === car.to_year && k.type === car.type);
+      k.to_year === car.to_year && k.type === car.type && !!k.loan === !!car.loan);
     if (has) { await car.destroy({ transaction: t }); c.droppedCareers++; }
     else { await car.update({ player_id: keeperId }, { transaction: t }); keeperCareers.push(car.get({ plain: true })); c.movedCareers++; }
   }
@@ -1993,9 +1847,16 @@ async function applyTeamClusters(clusters, dupeCount = null) {
                    AND c.to_year IS NOT DISTINCT FROM d.to_year AND c.type = d.type
                    AND c.loan IS NOT DISTINCT FROM d.loan AND c.id > d.id`, { k: keeper.id });
       careersRemoved += removed.rowCount || 0;
+      // ... or once as it was when still open (an earlier scrape) and once ended: keep the ended one
+      const [, reopened] = await q(`DELETE FROM careers c USING careers d
+                 WHERE c.team_id = :k AND d.team_id = :k AND c.player_id = d.player_id AND c.from_year = d.from_year
+                   AND c.type = d.type AND c.loan IS NOT DISTINCT FROM d.loan
+                   AND c.to_year IS NULL AND d.to_year IS NOT NULL
+                   AND d.apps >= c.apps AND d.goals >= c.goals AND c.id < d.id`, { k: keeper.id });
+      careersRemoved += reopened.rowCount || 0;
     });
   }
-  logger.info(`Teams merged: ${deleted} extra teams deleted; careers moved ${careersMoved}, exact copies removed ${careersRemoved}; team seasons moved ${seasonsMoved}, merged into existing ${seasonsMerged}.`);
+  logger.info(`Teams merged: ${deleted} extra teams deleted; careers moved ${careersMoved}, copies removed ${careersRemoved}; team seasons moved ${seasonsMoved}, merged into existing ${seasonsMerged}.`);
   return { clusters: clusters.length, dupes: dupeCount, applied: true };
 }
 
@@ -2107,7 +1968,148 @@ async function mergeDuplicatePlayers({ apply = false, loose = false } = {}) {
   return { clusters: clusters.length, dupes: dupeCount, ambiguous: ambiguous.length, applied: true };
 }
 
+// Go through every player and list career rows that are out-of-date copies of a newer row, checking each
+// suspected player's Wikipedia page. Also counts duplicate players, teams, team seasons and squad links.
+// Read-only unless `remove` (a reviewed report) is given; then exactly its `sure` careers and
+// `squadLinks` copies are deleted, in one transaction, and first written to `backupFile`.
+const PAGES_AT_ONCE = 2;   // more gets us refused by Wikipedia (429)
+const PAGE_CACHE_HOURS = 24;
+async function dedupeCareers({ reportFile, remove = null, backupFile = null } = {}) {
+  const [{ name: database, host }] = await db.query(
+    "SELECT current_database() AS name, COALESCE(host(inet_server_addr()), 'local socket') AS host", { type: QueryTypes.SELECT });
+  logger.info(`Database: ${database} on ${host}`);
+  if (remove) return removeCopies(remove, backupFile);
+
+  const rows = await db.query(
+    `SELECT c.*, t.name AS team, p.name AS player, p.wiki_link FROM careers c
+       JOIN teams t ON t.id = c.team_id JOIN players p ON p.id = c.player_id ORDER BY c.player_id, c.id`,
+    { type: QueryTypes.SELECT });
+  const byPlayer = new Map();
+  for (const r of rows) {
+    if (!byPlayer.has(r.player_id)) byPlayer.set(r.player_id, []);
+    byPlayer.get(r.player_id).push(r);
+  }
+
+  const report = { database, checkedAt: new Date().toISOString(), players: byPlayer.size, careers: rows.length, sure: [], uncertain: [], genuine: [] };
+  const suspects = [...byPlayer.values()].filter((own) => findCareerCopies(own).uncertain.length);
+  logger.info(`${rows.length} careers of ${byPlayer.size} players read; checking the pages of ${suspects.length} players`);
+  await getTeamIndex();
+  const cacheFile = reportFile && `${reportFile}.pages`;   // pages read for this report, reused for a day
+  const fresh = cacheFile && fs.existsSync(cacheFile) && Date.now() - fs.statSync(cacheFile).mtimeMs < PAGE_CACHE_HOURS * 3600e3;
+  const cache = fresh ? JSON.parse(fs.readFileSync(cacheFile, 'utf8')) : {};
+  const queue = [...suspects];
+  await Promise.all(Array.from({ length: PAGES_AT_ONCE }, async () => {
+    for (let own = queue.shift(); own; own = queue.shift()) {
+      const found = findCareerCopies(own, await careerPage(own[0].wiki_link, cache));
+      for (const list of ['sure', 'uncertain', 'genuine']) report[list].push(...found[list]);
+      if (queue.length % 50 === 0) {
+        logger.info(`${queue.length} players left to check`);
+        if (cacheFile) fs.writeFileSync(cacheFile, JSON.stringify(cache));
+      }
+    }
+  }));
+  if (cacheFile) fs.writeFileSync(cacheFile, JSON.stringify(cache));
+  for (const list of ['sure', 'uncertain', 'genuine']) report[list].sort((a, b) => a.older.id - b.older.id);
+
+  const one = async (sql) => db.query(sql, { type: QueryTypes.SELECT });
+  // each: a player's second link to the same squad, with the first one
+  report.squadLinks = (await one(`SELECT row_to_json(k) AS keep, row_to_json(d) AS remove FROM player_team_seasons d
+    JOIN player_team_seasons k USING (player_id, team_season_id)
+    WHERE d.id > k.id AND k.id = (SELECT MIN(id) FROM player_team_seasons m WHERE m.player_id = d.player_id AND m.team_season_id = d.team_season_id)
+      AND (d.appearances, d.goals) IS NOT DISTINCT FROM (k.appearances, k.goals) ORDER BY d.id`));
+  report.teamSeasons = await one(`SELECT team_id, league_season_id, array_agg(id ORDER BY id) AS ids FROM team_seasons
+    GROUP BY team_id, league_season_id HAVING COUNT(*) > 1`);
+  report.playersSamePerson = await one(`SELECT name_basic, birth_date, array_agg(id ORDER BY id) AS ids FROM players
+    WHERE name_basic IS NOT NULL AND birth_date IS NOT NULL GROUP BY name_basic, birth_date HAVING COUNT(*) > 1`);
+  report.playersSamePage = groupBy(await one('SELECT id, name, wiki_link FROM players ORDER BY id'), (p) => normalizeWikiLink(p.wiki_link));
+  const teams = await one('SELECT id, name, wiki_link FROM teams ORDER BY id');
+  report.teamsSamePage = groupBy(teams, (t) => normalizeTeamLink(t.wiki_link));
+  report.teamsSameName = groupBy(teams, (t) => t.name.toLowerCase());
+
+  const counts = Object.fromEntries(Object.entries(report).filter(([, v]) => Array.isArray(v)).map(([k, v]) => [k, v.length]));
+  logger.info(`Duplicates found: ${JSON.stringify(counts)}`);
+  if (reportFile) {
+    fs.writeFileSync(reportFile, JSON.stringify(report, null, 1));
+    logger.info(`Full lists written to ${reportFile}. Nothing was changed.`);
+  }
+  return report;
+}
+
+function groupBy(rows, keyOf) {
+  const groups = new Map();
+  for (const r of rows) {
+    const k = keyOf(r);
+    if (k) groups.set(k, [...(groups.get(k) || []), r]);
+  }
+  return [...groups.values()].filter((g) => g.length > 1);
+}
+
+// A player's page as findCareerCopies() needs it, or null when there is none. Creates no teams. Pages already in
+// `cache` are not read again.
+async function careerPage(wikiLink, cache) {
+  if (!wikiLink) return null;
+  if (!(wikiLink in cache)) {
+    try {
+      const html = await fetchWikiPage(wikiLink);
+      cache[wikiLink] = html && readCareerSpells(cheerio.load(html));
+    } catch (error) {
+      logger.error(`Page not read: ${wikiLink}: ${error.message}`);
+      return null;
+    }
+  }
+  const page = cache[wikiLink];
+  if (!page) return null;
+  const spells = [];
+  for (const spell of page.spells) {
+    const team = await findCareerTeam(spell.teamName, spell.teamUrl);
+    spells.push({ ...spell, team_id: team ? team.id : null });
+  }
+  return { ...page, spells };
+}
+
+const COPIED_TABLES = {
+  careers: ['id', 'from_year', 'to_year', 'type', 'loan', 'player_id', 'team_id', 'apps', 'goals'],
+  player_team_seasons: ['id', 'player_id', 'team_season_id', 'appearances', 'goals'],
+};
+
+// Remove the reviewed copies of a report: { sure, squadLinks }. All or nothing.
+async function removeCopies(report, backupFile) {
+  if (!backupFile) throw new Error('A backup file is needed before anything is removed');
+  const work = {
+    careers: report.sure.map((c) => ({ remove: c.older, keep: c.newer })),
+    player_team_seasons: report.squadLinks,
+  };
+  await db.transaction(async (transaction) => {
+    const backup = [];
+    for (const [table, copies] of Object.entries(work)) {
+      if (!copies.length) continue;
+      const columns = COPIED_TABLES[table];
+      const ids = copies.flatMap((c) => [c.remove.id, c.keep.id]);
+      const now = new Map((await db.query(`SELECT * FROM ${table} WHERE id IN (:ids) FOR UPDATE`,
+        { replacements: { ids }, transaction, type: QueryTypes.SELECT })).map((r) => [r.id, r]));
+      const changed = (seen) => !now.has(seen.id) || columns.some((k) => now.get(seen.id)[k] !== seen[k]);
+      const moved = copies.filter((c) => changed(c.remove) || changed(c.keep));
+      if (moved.length) throw new Error(`${moved.length} ${table} rows changed since the report (e.g. ${moved[0].remove.id}); make a new report`);
+
+      const names = columns.map((c) => `"${c}"`).join(', ');
+      for (const { remove } of copies) {
+        backup.push(`INSERT INTO ${table} (${names}) VALUES (${columns.map((c) => db.escape(now.get(remove.id)[c])).join(', ')});`);
+      }
+      const [, result] = await db.query(`DELETE FROM ${table} WHERE id IN (:ids)`,
+        { replacements: { ids: copies.map((c) => c.remove.id) }, transaction });
+      if (result.rowCount !== copies.length) throw new Error(`Expected to remove ${copies.length} ${table}, got ${result.rowCount}; rolled back`);
+    }
+    // written before the commit: if this fails, nothing is removed
+    fs.writeFileSync(backupFile, `BEGIN;\n${backup.join('\n')}\nCOMMIT;\n`, { flag: 'wx' });
+    logger.info(`Backup of ${backup.length} rows written to ${backupFile} (restore with psql -f)`);
+  });
+  const removed = Object.fromEntries(Object.entries(work).map(([table, copies]) => [table, copies.length]));
+  logger.info(`Removed: ${JSON.stringify(removed)}`);
+  return removed;
+}
+
 module.exports = {
+  dedupeCareers,
   mergeDuplicateTeams,
   mergeDuplicateTeamSeasons,
   findOrCreateTeam,
