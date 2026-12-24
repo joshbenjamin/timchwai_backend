@@ -61,7 +61,6 @@ All GET, JSON. Controllers are in `models/controllers/`.
 | `/player?playerId=` | `getPlayerById` | Player with career. 400 if `playerId` missing. |
 | `/random_player` | `getRandomPlayer` | Used by the "Get random player" button. Only players with a squad entry in a `RANDOM_PLAYER_LEAGUE` (Premier League) season, 100+ apps in one career. |
 | `/player_in_team_seasons` | `getPlayerInTeamSeasons` | |
-| `/random_euros_2024` | `getPlayerInEuros2024` | |
 | `/last_sync` | `SyncController.getLastSync` | `{last_sync}`: the most recent `players.updatedAt`, i.e. when any player was last modified. Shown in the app header. |
 | `/leagues`, `/leagues_with_seasons`, `/league_seasons` | `LeagueController` | |
 | `/teams`, `/teams_in_seasons` | `TeamController` | |
