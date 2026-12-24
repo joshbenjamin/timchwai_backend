@@ -31,4 +31,18 @@ function footballersListed($, year) {
   return [...new Set(links)];
 }
 
-module.exports = { fitImageLink, birthDate, isPlayerPage, footballersListed };
+// The name to keep for one player stored under several: the one the page uses, else the fullest one. Squad tables
+// leave marks behind ("Andy King*", "Diego Costa2", "Jack Grealish HG2 /"); such a name is only used as a last resort.
+function bestName(title, names) {
+  const page = (title || '').replace(/\s*\([^)]*\)$/, '');
+  if (names.includes(page)) return page;
+  const clean = names.filter((n) => !/[\d*/]| {2}| [A-Z]$/.test(n));
+  return [...(clean.length ? clean : names)].sort((a, b) => b.length - a.length)[0];
+}
+
+// Squads ({ team_id, team, year }) a player cannot have been in according to the spells on the page. A squad list
+// may be a season ahead of the spell, so a spell that starts the next year still counts.
+const squadsNotOnPage = (spells, squads) => squads.filter((q) => !spells.some((s) =>
+  (s.team_id === q.team_id || s.teamName === q.team) && s.from_year <= q.year + 1 && (s.to_year ?? Infinity) >= q.year));
+
+module.exports = { bestName, squadsNotOnPage, fitImageLink, birthDate, isPlayerPage, footballersListed };

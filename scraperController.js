@@ -16,6 +16,7 @@ const {
     mergeDuplicateTeamSeasons,
     dedupeCareers,
     relinkPlayer,
+    mergeSamePagePlayers,
     currentSeasonStartYear,
     latestProcessedSeason,
     processEuro2024Players,
@@ -112,7 +113,7 @@ const argv = yargs(hideBin(process.argv))
   .option('func', {
     alias: 'f',
     description: 'Specify which function to execute',
-    choices: ['league', 'internationalLeague', 'players', 'teams', 'addPlayer', 'refreshPlayers', 'mergeDuplicates', 'cleanFootnoteNames', 'mergeTeams', 'mergeTeamSeasons', 'dedupeCareers', 'relinkPlayer'],
+    choices: ['league', 'internationalLeague', 'players', 'teams', 'addPlayer', 'refreshPlayers', 'mergeDuplicates', 'cleanFootnoteNames', 'mergeTeams', 'mergeTeamSeasons', 'dedupeCareers', 'relinkPlayer', 'mergeSamePage'],
     demandOption: true,
   })
   .option('leagueName', {
@@ -170,6 +171,10 @@ const argv = yargs(hideBin(process.argv))
     description: 'mergeDuplicates / cleanFootnoteNames: actually change data (default is a dry run that only reports)',
     type: 'boolean',
     default: false,
+  })
+  .option('plan', {
+    description: 'mergeSamePage: file for the plan (with --apply: the reviewed plan to carry out)',
+    type: 'string',
   })
   .option('report', {
     description: 'dedupeCareers: file for the full lists (with --apply: the reviewed report whose copies are removed)',
@@ -236,6 +241,13 @@ const argv = yargs(hideBin(process.argv))
     } else if (argv.func === 'mergeTeamSeasons') {
       await mergeDuplicateTeamSeasons({ apply: argv.apply });
       console.log('mergeTeamSeasons finished');
+    } else if (argv.func === 'mergeSamePage') {
+      if (!argv.plan) {
+        console.error('mergeSamePage needs --plan <file>.');
+        process.exit(1);
+      }
+      await mergeSamePagePlayers({ planFile: argv.plan, apply: argv.apply });
+      console.log('mergeSamePage finished');
     } else if (argv.func === 'relinkPlayer') {
       if (!argv.playerLink || !argv.ids || argv.ids.length !== 1) {
         console.error('relinkPlayer needs --ids <one id> and --playerLink <page>.');

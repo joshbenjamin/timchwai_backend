@@ -11,7 +11,7 @@ const fetchWikiResponse = require('./wikimedia');
 const { fetchWikiPage } = fetchWikiResponse;
 const { readCareerSpells, planCareerSync, findCareerCopies, spellKey } = require('./careers');
 
-const { fitImageLink, birthDate, isPlayerPage, footballersListed } = require('./playerPage');
+const { bestName, squadsNotOnPage, fitImageLink, birthDate, isPlayerPage, footballersListed } = require('./playerPage');
 
 const logger = require('../logger');
 const { Sequelize, Op, QueryTypes } = require('sequelize');
@@ -1373,6 +1373,70 @@ async function relinkPlayer({ id, link, apply = false }) {
   return { applied: true };
 }
 
+// Players stored more than once under different names but with the same Wikipedia page ("Alisson" / "Alisson Becker").
+// Writes a plan to `planFile`: `merge` (every squad of every row fits the page) and `held` (some squad does not, so a
+// row may be, or be mixed up with, somebody else). With apply = true exactly the `merge` part of that reviewed plan is
+// carried out, in one transaction, unless one of its rows changed since.
+async function mergeSamePagePlayers({ planFile, apply = false }) {
+  const [{ name: database }] = await db.query('SELECT current_database() AS name', { type: QueryTypes.SELECT });
+  logger.info(`Database: ${database}`);
+  if (apply) return applySamePagePlan(JSON.parse(fs.readFileSync(planFile, 'utf8')).merge);
+
+  const plan = { database, merge: [], held: [] };
+  const groups = groupBy(await playerSnapshots(), (p) => normalizeWikiLink(p.wiki_link));
+  const cache = {};
+  await getTeamIndex();
+  const readGroup = async (rows) => {
+    const page = await careerPage(encodeURI(normalizeWikiLink(rows[0].wiki_link)), cache);
+    const entry = { page: rows[0].wiki_link, name: bestName(page && page.title, rows.map((r) => r.name)), keep: rows[0], merge: rows.slice(1) };
+    const misfits = page ? rows.flatMap((r) => squadsNotOnPage(page.spells, r.squads).map((q) => `${r.id} ${r.name}: ${q.team} ${q.year}`)) : ['page could not be read'];
+    if (new Set(rows.map((r) => r.birth_date)).size > 1) misfits.push('birth dates differ');
+    if (misfits.length) plan.held.push({ ...entry, misfits });
+    else plan.merge.push(entry);
+  };
+  await Promise.all(Array.from({ length: PAGES_AT_ONCE }, async () => {
+    for (let rows = groups.shift(); rows; rows = groups.shift()) await readGroup(rows);
+  }));
+  for (const list of [plan.merge, plan.held]) list.sort((x, y) => x.keep.id - y.keep.id);
+  fs.writeFileSync(planFile, JSON.stringify(plan, null, 1));
+  logger.info(`Same page: ${plan.merge.length} players to merge (${plan.merge.reduce((n, e) => n + e.merge.length, 0)} extra rows), ${plan.held.length} held back. Plan written to ${planFile}. Nothing was changed.`);
+  return plan;
+}
+
+// Players with a page, and the squads they are in; only `ids` when given
+async function playerSnapshots(ids = null, transaction = null) {
+  return db.query(`SELECT p.id, p.name, p.wiki_link, p.birth_date::date::text AS birth_date,
+      COALESCE((SELECT json_agg(json_build_object('team_id', t.id, 'team', t.name, 'year', ls.from_year) ORDER BY s.id)
+        FROM player_team_seasons s JOIN team_seasons ts ON ts.id = s.team_season_id JOIN teams t ON t.id = ts.team_id
+        JOIN league_seasons ls ON ls.id = ts.league_season_id WHERE s.player_id = p.id), '[]') AS squads
+    FROM players p WHERE ${ids ? 'p.id IN (:ids)' : 'p.wiki_link IS NOT NULL'} ORDER BY p.id`,
+  { replacements: { ids }, transaction, type: QueryTypes.SELECT });
+}
+
+async function applySamePagePlan(entries) {
+  const counters = newCounters();
+  await db.transaction(async (transaction) => {
+    const seen = entries.flatMap((e) => [e.keep, ...e.merge]);
+    const now = new Map((await playerSnapshots(seen.map((r) => r.id), transaction)).map((r) => [r.id, JSON.stringify(r)]));
+    const changed = seen.filter((r) => now.get(r.id) !== JSON.stringify(r));
+    if (changed.length) throw new Error(`${changed.length} players changed since the plan (e.g. ${changed[0].id} ${changed[0].name}); make a new plan`);
+
+    for (const { keep, merge, name } of entries) {
+      for (const extra of merge) {
+        // what only the extra row knows is kept
+        await db.query(`UPDATE players k SET image = COALESCE(k.image, d.image), full_name = COALESCE(NULLIF(k.full_name, ''), d.full_name),
+            height = COALESCE(k.height, d.height), birth_place = COALESCE(NULLIF(k.birth_place, ''), d.birth_place),
+            positions = COALESCE(NULLIF(k.positions, '{}'), d.positions)
+          FROM players d WHERE k.id = :keep AND d.id = :extra`, { replacements: { keep: keep.id, extra: extra.id }, transaction });
+        await absorbPlayer(keep.id, extra.id, transaction, counters);
+      }
+      await Player.update({ name, name_basic: replaceNameCharacters(name) }, { where: { id: keep.id }, transaction });
+    }
+  });
+  logger.info(`Merged ${entries.length} players: ${JSON.stringify(counters)}`);
+  return counters;
+}
+
 async function correctPlayerNameWikiDuplicates(){
   try {
     const duplicateNames = await Player.findAll({
@@ -2108,7 +2172,8 @@ async function careerPage(wikiLink, cache) {
   if (!(wikiLink in cache)) {
     try {
       const html = await fetchWikiPage(wikiLink);
-      cache[wikiLink] = html && readCareerSpells(cheerio.load(html));
+      const $ = html && cheerio.load(html);
+      cache[wikiLink] = html && { ...readCareerSpells($), title: $('h1').first().text() };
     } catch (error) {
       logger.error(`Page not read: ${wikiLink}: ${error.message}`);
       return null;
@@ -2170,6 +2235,7 @@ async function removeCopies(report, backupFile) {
 module.exports = {
   dedupeCareers,
   relinkPlayer,
+  mergeSamePagePlayers,
   mergeDuplicateTeams,
   mergeDuplicateTeamSeasons,
   findOrCreateTeam,
