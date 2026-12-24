@@ -9,6 +9,7 @@ const {League, LeagueSeason, Team, TeamSeason, Player, PlayerTeamSeason, Career}
 
 const fetchWikiResponse = require('./wikimedia');
 const { fetchWikiPage } = fetchWikiResponse;
+const teamAliases = require('./teamAliases.json');
 const { readCareerSpells, planCareerSync, findCareerCopies, spellKey } = require('./careers');
 
 const { bestName, squadsNotOnPage, fitImageLink, birthDate, isPlayerPage, footballersListed } = require('./playerPage');
@@ -55,11 +56,13 @@ async function findOrCreatePlayer(name, wiki_link) {
 
 // Same idea for clubs: "Paris_Saint-Germain_F.C." / "Paris_Saint-Germain_FC", "Brighton_%26_Hove…" / "Brighton_&_Hove…",
 // "1._FC_K%C3%B6ln" / "1._FC_Köln" are one club. Compare links ignoring encoding, accents, case and punctuation.
+// teamAliases.json: links of clubs whose page was renamed, which other pages still use, to the current one (both normalized).
 function normalizeTeamLink(link) {
   if (!link) return '';
   let l = String(link);
   try { l = decodeURIComponent(l); } catch (e) { /* keep as is */ }
-  return l.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const key = l.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return teamAliases[key] || key;
 }
 
 // Index of every team by normalized link (a few thousand rows), built once per process and kept up to date.
@@ -1960,11 +1963,11 @@ async function applyTeamClusters(clusters, dupeCount = null) {
         await q('DELETE FROM teams WHERE id = :d', { d: dupe.id });
         deleted++;
       }
-      // a player now has the same spell at the keeper twice: keep the oldest row
+      // a player now has the same spell at the keeper twice: keep the row with the most apps and goals (the newer figures)
       const [, removed] = await q(`DELETE FROM careers c USING careers d
                  WHERE c.team_id = :k AND d.team_id = :k AND c.player_id = d.player_id AND c.from_year = d.from_year
                    AND c.to_year IS NOT DISTINCT FROM d.to_year AND c.type = d.type
-                   AND c.loan IS NOT DISTINCT FROM d.loan AND c.id > d.id`, { k: keeper.id });
+                   AND c.loan IS NOT DISTINCT FROM d.loan AND (c.apps, c.goals, -c.id) < (d.apps, d.goals, -d.id)`, { k: keeper.id });
       careersRemoved += removed.rowCount || 0;
       // ... or once as it was when still open (an earlier scrape) and once ended: keep the ended one
       const [, reopened] = await q(`DELETE FROM careers c USING careers d
@@ -2236,6 +2239,7 @@ module.exports = {
   dedupeCareers,
   relinkPlayer,
   mergeSamePagePlayers,
+  normalizeTeamLink,
   mergeDuplicateTeams,
   mergeDuplicateTeamSeasons,
   findOrCreateTeam,
