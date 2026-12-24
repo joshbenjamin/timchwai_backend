@@ -11,6 +11,8 @@ const fetchWikiResponse = require('./wikimedia');
 const { fetchWikiPage } = fetchWikiResponse;
 const { readCareerSpells, planCareerSync, findCareerCopies, spellKey } = require('./careers');
 
+const { fitImageLink, birthDate, isPlayerPage, footballersListed } = require('./playerPage');
+
 const logger = require('../logger');
 const { Sequelize, Op, QueryTypes } = require('sequelize');
 const db = require('../database');
@@ -1164,14 +1166,22 @@ async function processPlayerPage(player, { refresh = false, prune = null } = {})
   const response = await fetchWikiResponse(player.wiki_link);
 
   if (response && response.status === 200){
-    const $ = cheerio.load(response.data);
+    let $ = cheerio.load(response.data);
+    if (!isPlayerPage($)) {
+      const moved = await findMovedPage($, player);
+      if (moved) {
+        logger.info(`Page of ${player.name} moved: ${player.wiki_link} -> ${moved.link}`);
+        await Player.update({ wiki_link: moved.link }, { where: { id: player.id } });
+        $ = moved.$;
+      }
+    }
     // Wikipedia gives the player infobox class "infobox vcard", or "infobox infobox-table vcard" on newer pages
     const vcardBox = $('table.infobox.vcard').first();
     const infobox = vcardBox.length ? vcardBox : $('table.infobox').first();
 
     if (!infobox.length){
-      logger.info(`No infobox found for: ${player.name}`);
-      return;
+      logger.error(`Not synced, no player page at ${player.wiki_link}: ${player.name} (${player.id})`);
+      return { notSynced: true };
     }
 
     const positionCell = infobox.find('.infobox-label')
@@ -1241,7 +1251,7 @@ async function processPlayerPage(player, { refresh = false, prune = null } = {})
       name_basic: nameBasic,
       full_name: fullName,
       positions: positions,
-      image: imageSource ? imageSource : null,
+      image: fitImageLink(imageSource),
       birth_date: dateOfBirth,
       height: heightInMeters,
       birth_place: birthPlace,
@@ -1323,6 +1333,44 @@ async function processPlayerPage(player, { refresh = false, prune = null } = {})
   }
 
 
+}
+
+// Wikipedia renames "Curtis_Jones_(footballer)" to "Curtis_Jones_(footballer,_born_2001)" when another one appears,
+// and the old link then opens a list of both. Returns the listed page with this player's exact birth date, or null.
+const MOST_PAGES_TRIED = 8;
+async function findMovedPage($, player) {
+  if (!player.birth_date) return null;
+  const born = new Date(player.birth_date).toISOString().slice(0, 10);
+  for (const link of footballersListed($, born.slice(0, 4)).slice(0, MOST_PAGES_TRIED)) {
+    const html = await fetchWikiPage(link);
+    const page = html && cheerio.load(html);
+    if (page && isPlayerPage(page) && birthDate(page) === born) return { link: normalizeWikiLink(link), $: page };
+  }
+  return null;
+}
+
+// Point a player stored with the wrong page ("Icardi") at the right one. When that page already belongs to another
+// player the two are the same person, and this row is merged into that one. Dry run unless apply = true.
+async function relinkPlayer({ id, link, apply = false }) {
+  const player = await Player.findByPk(id);
+  if (!player) throw new Error(`No player with id ${id}`);
+  const target = normalizeWikiLink(link);
+  const others = await Player.findAll({ attributes: ['id', 'name', 'wiki_link'], where: { id: { [Op.ne]: id } }, order: [['id', 'ASC']], raw: true });
+  const keeper = others.find((p) => normalizeWikiLink(p.wiki_link) === target);
+  logger.info(`${player.id} ${player.name} (${player.wiki_link}) -> ${target}: ${keeper ? `merge into ${keeper.id} ${keeper.name}` : 'change the link and read the page'}`);
+  if (!apply) { logger.info('Dry run only. Re-run with --apply.'); return { applied: false }; }
+
+  if (keeper) {
+    const counters = newCounters();
+    await db.transaction((t) => absorbPlayer(keeper.id, player.id, t, counters));
+    logger.info(`Merged: ${JSON.stringify(counters)}`);
+    return { applied: true, mergedInto: keeper.id };
+  }
+  const html = await fetchWikiPage(target);
+  if (!html || !isPlayerPage(cheerio.load(html))) throw new Error(`${target} is not a player's page`);
+  await player.update({ wiki_link: target });
+  await processPlayer(player);
+  return { applied: true };
 }
 
 async function correctPlayerNameWikiDuplicates(){
@@ -1625,8 +1673,13 @@ async function deleteDuplicatePlayers(){
 
 // Re-scrape existing players (careers, apps, goals, bio), least recently updated first.
 // Safe to re-run: careers are findOrCreate + update, and existing values/images are preserved.
-async function refreshPlayers({ limit = 50, name = null, missingPositions = false, prune = null } = {}) {
+async function refreshPlayers({ limit = 50, name = null, missingPositions = false, prune = null, ids = null } = {}) {
   const where = { name_basic: { [Op.ne]: null }, wiki_link: { [Op.ne]: null } };
+  if (ids) {   // exactly these players, also ones never processed so far
+    where.id = { [Op.in]: ids };
+    delete where.name_basic;
+    limit = ids.length;
+  }
   if (missingPositions) {
     where[Op.and] = [Sequelize.literal("(positions IS NULL OR positions = '{}')")];
   }
@@ -1641,9 +1694,11 @@ async function refreshPlayers({ limit = 50, name = null, missingPositions = fals
   let failed = 0;
   let staleTotal = 0;
   let stalePlayers = 0;
+  const notSynced = [];
   for (let i = 0; i < players.length; i++) {
     try {
-      const result = await processPlayer(players[i], { refresh: true, prune });
+      const result = await processPlayer(players[i], { refresh: players[i].name_basic !== null, prune });
+      if (result && result.notSynced) notSynced.push(`${players[i].id} ${players[i].name}`);
       if (result && result.stale) { staleTotal += result.stale; stalePlayers++; }
       ok++;
     } catch (error) {
@@ -1652,7 +1707,7 @@ async function refreshPlayers({ limit = 50, name = null, missingPositions = fals
     }
     logger.info(`Refreshed ${i + 1} of ${players.length} (${failed} failed)`);
   }
-  logger.info(`Refresh done: ${ok} processed, ${failed} failed`);
+  logger.info(`Refresh done: ${ok - notSynced.length} processed, ${failed} failed, ${notSynced.length} without a player page${notSynced.length ? `: ${notSynced.join(', ')}` : ''}`);
   if (prune) logger.info(`Stale careers ${prune === 'apply' ? 'removed' : 'found (not removed, re-run with --apply)'}: ${staleTotal} across ${stalePlayers} players`);
 }
 
@@ -2114,6 +2169,7 @@ async function removeCopies(report, backupFile) {
 
 module.exports = {
   dedupeCareers,
+  relinkPlayer,
   mergeDuplicateTeams,
   mergeDuplicateTeamSeasons,
   findOrCreateTeam,

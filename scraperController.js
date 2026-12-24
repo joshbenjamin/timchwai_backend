@@ -15,6 +15,7 @@ const {
     mergeDuplicateTeams,
     mergeDuplicateTeamSeasons,
     dedupeCareers,
+    relinkPlayer,
     currentSeasonStartYear,
     latestProcessedSeason,
     processEuro2024Players,
@@ -111,7 +112,7 @@ const argv = yargs(hideBin(process.argv))
   .option('func', {
     alias: 'f',
     description: 'Specify which function to execute',
-    choices: ['league', 'internationalLeague', 'players', 'teams', 'addPlayer', 'refreshPlayers', 'mergeDuplicates', 'cleanFootnoteNames', 'mergeTeams', 'mergeTeamSeasons', 'dedupeCareers'],
+    choices: ['league', 'internationalLeague', 'players', 'teams', 'addPlayer', 'refreshPlayers', 'mergeDuplicates', 'cleanFootnoteNames', 'mergeTeams', 'mergeTeamSeasons', 'dedupeCareers', 'relinkPlayer'],
     demandOption: true,
   })
   .option('leagueName', {
@@ -133,6 +134,11 @@ const argv = yargs(hideBin(process.argv))
     description: 'refreshPlayers: how many players to refresh (least recently updated first)',
     type: 'number',
     default: 50,
+  })
+  .option('ids', {
+    description: 'refreshPlayers: exactly these player ids, also ones never processed; relinkPlayer: the one player to change',
+    type: 'number',
+    array: true,
   })
   .option('name', {
     description: 'refreshPlayers: only players whose name contains this text',
@@ -218,7 +224,7 @@ const argv = yargs(hideBin(process.argv))
       await players();
       console.log('Processing all players completed successfully');
     } else if (argv.func === 'refreshPlayers') {
-      await refreshPlayers({ limit: argv.limit, name: argv.name, missingPositions: argv.missingPositions,
+      await refreshPlayers({ limit: argv.limit, ids: argv.ids, name: argv.name, missingPositions: argv.missingPositions,
         prune: argv.prune ? (argv.apply ? 'apply' : 'report') : null });
       console.log('Refreshing players completed');
     } else if (argv.func === 'mergeDuplicates') {
@@ -230,6 +236,13 @@ const argv = yargs(hideBin(process.argv))
     } else if (argv.func === 'mergeTeamSeasons') {
       await mergeDuplicateTeamSeasons({ apply: argv.apply });
       console.log('mergeTeamSeasons finished');
+    } else if (argv.func === 'relinkPlayer') {
+      if (!argv.playerLink || !argv.ids || argv.ids.length !== 1) {
+        console.error('relinkPlayer needs --ids <one id> and --playerLink <page>.');
+        process.exit(1);
+      }
+      await relinkPlayer({ id: argv.ids[0], link: argv.playerLink, apply: argv.apply });
+      console.log('relinkPlayer finished');
     } else if (argv.func === 'dedupeCareers') {
       if (!argv.report || (argv.apply && !argv.backup)) {
         console.error('dedupeCareers needs --report <file>, and --backup <file> with --apply.');
