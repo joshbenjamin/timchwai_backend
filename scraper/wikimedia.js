@@ -70,4 +70,24 @@ async function fetchWikiImage(url, delay = 500) {
   }
 }
 
+// The HTML of exactly this page, or null when it does not exist. Waits and tries again when Wikipedia says we are
+// too fast; throws when the page could not be read, so "no page" and "no answer" are never confused.
+async function fetchWikiPage(wikiLink, { tries = 5, delay = 300 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const { data } = await wikiClient.get(`https://en.wikipedia.org/wiki/${wikiLink}`, { timeout: 30000 });
+      await sleep(delay);
+      return data;
+    } catch (error) {
+      const status = error.response && error.response.status;
+      if (status === 404) return null;
+      if (attempt >= tries || (status && status !== 429 && status < 500)) throw error;
+      const wait = parseInt(error.response && error.response.headers['retry-after'], 10) || 5 * attempt;
+      logger.info(`Wikipedia answered ${status || error.code} for ${wikiLink}; trying again in ${wait}s`);
+      await sleep(wait * 1000);
+    }
+  }
+}
+
 module.exports = fetchWikiResponse;
+module.exports.fetchWikiPage = fetchWikiPage;
